@@ -1,0 +1,26 @@
+[project]
+name = "test_compression"
+version = "0.1.0"
+description = "Default template for PDM package"
+authors = [
+    {name = "", email = ""},
+]
+dependencies = ["numpy>=2.5.1", "scipy>=1.18.0", "matplotlib>=3.11.0", "pillow>=12.3.0", "scikit-image>=0.26.0", "imageio>=2.37.3", "torch>=2.13.0", "rasterio>=1.5.0", "earthengine-api>=1.7.35", "geedim>=2.0.0", "loguru>=0.7.3", "pyyaml>=6.0.3"]
+requires-python = "==3.12.*"
+readme = "README.md"
+license = {text = "MIT"}
+
+
+[tool.pdm.scripts._.env]
+PYTHONPATH = "src"
+
+[tool.pdm]
+distribution = false
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "ipykernel>=7.3.0",
+    "nbclient>=0.11.0",
+    "nbformat>=5.10.4",
+]
