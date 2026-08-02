@@ -20,8 +20,13 @@ class SIRENLayer(nn.Module):
                 bound = np.sqrt(6 / self.in_features) / self.w0
             self.linear.weight.uniform_(-bound, bound)
 
-    def forward(self, x, shift):
+    def forward(self, x, shift, scale=None):
         h = F.linear(x, self.linear.weight, self.linear.bias)
+        if scale is not None:
+            if scale.dim() == 1:
+                h = scale * h
+            else:
+                h = scale.unsqueeze(-2) * h
         if shift.dim() == 1:
             return torch.sin(self.w0 * (h + shift))
         return torch.sin(self.w0 * (h + shift.unsqueeze(-2)))
@@ -52,9 +57,11 @@ class LatentToModulation(nn.Module):
 class INRSiren(nn.Module):
     def __init__(self, in_features=2, hidden_features=128, hidden_layers=5,
                  out_features=1, w0=30.0, latent_dim=256,
-                 modulation_layers=1):
+                 modulation_layers=1, use_scale=False, output_bias=0.0):
         super().__init__()
         self.n_sin_layers = hidden_layers + 1
+        self.use_scale = use_scale
+        self.output_bias = output_bias
         layers = [SIRENLayer(in_features, hidden_features, is_first=True, w0=w0)]
         for _ in range(hidden_layers):
             layers.append(SIRENLayer(hidden_features, hidden_features, w0=w0))
@@ -64,14 +71,23 @@ class INRSiren(nn.Module):
             bound = np.sqrt(6 / hidden_features) / w0
             self.final.weight.uniform_(-bound, bound)
 
-        num_modulations = self.n_sin_layers * hidden_features
+        n_mod_per_layer = hidden_features * (2 if use_scale else 1)
+        num_modulations = self.n_sin_layers * n_mod_per_layer
         self.latent_to_shift = LatentToModulation(
             latent_dim, num_modulations,
             dim_hidden=latent_dim, num_layers=modulation_layers,
         )
 
     def forward(self, x, phi):
-        shifts = self.latent_to_shift(phi).chunk(self.n_sin_layers, -1)
-        for layer, shift in zip(self.layers, shifts):
-            x = layer(x, shift)
-        return self.final(x)
+        modulations = self.latent_to_shift(phi)
+        if self.use_scale:
+            chunks = modulations.chunk(self.n_sin_layers * 2, -1)
+            for i, layer in enumerate(self.layers):
+                shift = chunks[2 * i]
+                scale = chunks[2 * i + 1] + 1.0
+                x = layer(x, shift, scale)
+        else:
+            shifts = modulations.chunk(self.n_sin_layers, -1)
+            for layer, shift in zip(self.layers, shifts):
+                x = layer(x, shift)
+        return self.final(x) + self.output_bias

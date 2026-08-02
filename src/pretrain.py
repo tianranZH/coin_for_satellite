@@ -127,18 +127,41 @@ def meta_train(tiles_np, args):
         hidden_layers=args.hidden_layers, out_features=1,
         w0=args.w0, latent_dim=args.latent_dim,
         modulation_layers=args.modulation_layers,
+        use_scale=getattr(args, 'scale_shift', False),
+        output_bias=getattr(args, 'output_bias', 0.0),
     ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.meta_lr)
-    scheduler = None
-    if getattr(args, 'meta_lr_min', None) is not None:
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=args.meta_steps, eta_min=args.meta_lr_min)
 
     best_loss = float("inf")
     best_state = None
     no_improve = 0
+    start_step = 0
 
-    for step in range(args.meta_steps):
+    resume_path = getattr(args, 'resume', None)
+    if resume_path:
+        ckpt = torch.load(resume_path, map_location=device, weights_only=False)
+        if isinstance(ckpt, dict) and "model" in ckpt:
+            model.load_state_dict(ckpt["model"])
+            optimizer.load_state_dict(ckpt["optimizer"])
+            for pg in optimizer.param_groups:
+                pg["lr"] = args.meta_lr
+            best_loss = ckpt.get("best_loss", float("inf"))
+            start_step = ckpt.get("step", 0)
+            best_state = {k: v.clone() for k, v in model.state_dict().items()}
+            print(f"Resumed from step {start_step}, best_loss={best_loss:.6f}, lr={args.meta_lr:.2e}", flush=True)
+        else:
+            model.load_state_dict(ckpt)
+            best_state = {k: v.clone() for k, v in model.state_dict().items()}
+            print(f"Loaded weights from checkpoint (no optimizer state, restarting from step 0)")
+
+    remaining_steps = args.meta_steps - start_step
+    scheduler = None
+    if getattr(args, 'meta_lr_min', None) is not None and remaining_steps > 0:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=remaining_steps, eta_min=args.meta_lr_min)
+        print(f"Cosine LR: {args.meta_lr:.2e} → {args.meta_lr_min:.2e} over {remaining_steps} steps", flush=True)
+
+    for step in range(start_step, args.meta_steps):
         optimizer.zero_grad()
         idx = np.random.choice(len(tiles), args.meta_batch, replace=False)
         batch = tiles[idx].reshape(args.meta_batch, -1, 1)
@@ -170,12 +193,18 @@ def meta_train(tiles_np, args):
         if step % 200 == 0:
             lr_now = optimizer.param_groups[0]["lr"]
             print(f"  step {step:>6d}  loss={loss.item():.6f}  "
-                  f"best={best_loss:.6f}  lr={lr_now:.2e}")
+                  f"best={best_loss:.6f}  lr={lr_now:.2e}",
+                  flush=True)
 
-        if step >= 500 and step % 1000 == 0 and best_state is not None:
+        if step >= 200 and step % 200 == 0 and best_state is not None:
             ckpt_path = Path(args.output) / "checkpoint_best.pth"
             ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-            torch.save(best_state, ckpt_path)
+            torch.save({
+                "model": best_state,
+                "optimizer": optimizer.state_dict(),
+                "best_loss": best_loss,
+                "step": step,
+            }, ckpt_path)
 
     model.load_state_dict(best_state)
     print(f"Meta-training done. Best outer loss: {best_loss:.6f}")
@@ -185,6 +214,7 @@ def meta_train(tiles_np, args):
 def save_pretrained(path, model, args):
     Path(path).mkdir(parents=True, exist_ok=True)
 
+    cache_meta_path = str(args.cache).replace(".npy", "_meta.json")
     meta = {
         "tile_size": args.tile_size,
         "latent_dim": args.latent_dim,
@@ -192,6 +222,9 @@ def save_pretrained(path, model, args):
         "hidden_layers": args.hidden_layers,
         "modulation_layers": args.modulation_layers,
         "w0": args.w0,
+        "use_scale": getattr(args, 'scale_shift', False),
+        "output_bias": getattr(args, 'output_bias', 0.0),
+        "cache_meta": cache_meta_path,
     }
     with open(Path(path) / "pretrain_meta.json", "w") as f:
         json.dump(meta, f, indent=2)
@@ -224,6 +257,10 @@ def main():
     g.add_argument("--hidden-layers", type=int, default=3)
     g.add_argument("--modulation-layers", type=int, default=1)
     g.add_argument("--w0", type=float, default=30.0)
+    g.add_argument("--scale-shift", action="store_true",
+                   help="Use COIN++ scale+shift modulation")
+    g.add_argument("--output-bias", type=float, default=0.0,
+                   help="Add constant bias to model output (COIN++ uses 0.5)")
 
     g = p.add_argument_group("meta-training")
     g.add_argument("--meta-steps", type=int, default=100000)
@@ -239,6 +276,8 @@ def main():
     g = p.add_argument_group("output")
     g.add_argument("--output", required=True,
                    help="Directory to save pretrained model")
+    g.add_argument("--resume", type=str, default=None,
+                   help="Path to checkpoint_best.pth to resume training from")
 
     g = p.add_argument_group("reproducibility")
     g.add_argument("--seed", type=int, default=42)

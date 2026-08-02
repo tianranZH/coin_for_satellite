@@ -19,13 +19,18 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 def load_image(path):
     with rasterio.open(path) as src:
         nodata = src.nodata
-        img = src.read(1)
+        img = src.read(1).astype(np.float32)
         profile = dict(src.profile)
-    valid = img != nodata
-    n_nodata = int((~valid).sum())
+    invalid = ~np.isfinite(img)
+    if nodata is not None:
+        invalid |= (img == nodata)
+    n_nodata = int(invalid.sum())
     if n_nodata > 0:
-        img[~valid] = median_filter(img, size=3)[~valid]
-        img[img == nodata] = np.median(img[valid])
+        valid = ~invalid
+        img[invalid] = median_filter(img, size=3)[invalid]
+        still_bad = ~np.isfinite(img)
+        if still_bad.any():
+            img[still_bad] = np.median(img[valid])
     print(f"Loaded {path}: {img.shape}, dtype={img.dtype}, nodata pixels filled={n_nodata}")
     profile["transform"] = list(profile["transform"])[:6]
     return img, profile
@@ -75,6 +80,7 @@ def meta_train(img_norm, args):
         hidden_layers=args.hidden_layers, out_features=1,
         w0=args.w0, latent_dim=args.latent_dim,
         modulation_layers=args.modulation_layers,
+        use_scale=args.scale_shift, output_bias=args.output_bias,
     ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.meta_lr)
     scheduler = None
@@ -116,7 +122,8 @@ def meta_train(img_norm, args):
 
         if step % 100 == 0:
             lr_now = optimizer.param_groups[0]["lr"]
-            print(f"  step {step:>5d}  loss={loss.item():.6f}  best={best_loss:.6f}  lr={lr_now:.2e}")
+            print(f"  step {step:>5d}  loss={loss.item():.6f}  best={best_loss:.6f}  lr={lr_now:.2e}",
+                  flush=True)
 
         if step >= 500 and step % 500 == 0 and best_state is not None:
             ckpt_path = Path(args.output) / "checkpoint_best.pth"
@@ -205,6 +212,10 @@ def main():
     g.add_argument("--modulation-layers", type=int, default=1,
                    help="Layers in latent-to-modulation MLP (1=linear, 3=COIN++ default)")
     g.add_argument("--w0", type=float, default=30.0)
+    g.add_argument("--scale-shift", action="store_true",
+                   help="Use COIN++ scale+shift modulation instead of shift-only")
+    g.add_argument("--output-bias", type=float, default=0.0,
+                   help="Add constant bias to model output (COIN++ uses 0.5)")
     g.add_argument("--pretrained", type=str, default=None,
                    help="Path to pretrained model dir (skips meta-training)")
 
@@ -241,7 +252,6 @@ def main():
 
     # 1. Load & normalise
     img, profile = load_image(args.input)
-    img_norm, scale, offset = normalise(img)
 
     # 2. Meta-train or load pretrained
     grid = make_grid(args.tile_size)
@@ -255,6 +265,8 @@ def main():
             hidden_layers=pt_meta["hidden_layers"], out_features=1,
             w0=pt_meta["w0"], latent_dim=pt_meta["latent_dim"],
             modulation_layers=pt_meta.get("modulation_layers", 1),
+            use_scale=pt_meta.get("use_scale", False),
+            output_bias=pt_meta.get("output_bias", 0.0),
         ).to(device)
         state = torch.load(Path(args.pretrained) / "pretrained.pth",
                            map_location=device, weights_only=True)
@@ -264,7 +276,47 @@ def main():
         args.hidden_layers = pt_meta["hidden_layers"]
         args.modulation_layers = pt_meta.get("modulation_layers", 1)
         args.w0 = pt_meta["w0"]
+        args.scale_shift = pt_meta.get("use_scale", False)
+        args.output_bias = pt_meta.get("output_bias", 0.0)
+
+        # Use the same normalization the model was pretrained with
+        cache_meta_path = pt_meta.get("cache_meta")
+        cache_meta = None
+        if cache_meta_path and Path(cache_meta_path).exists():
+            with open(cache_meta_path) as f:
+                cache_meta = json.load(f)
+        else:
+            for search_dir in [Path(args.pretrained).parent, Path("data")]:
+                for cp in sorted(search_dir.glob("*_meta.json")):
+                    if cp.name == "pretrain_meta.json":
+                        continue
+                    with open(cp) as f:
+                        candidate = json.load(f)
+                    if "vmin" in candidate:
+                        cache_meta = candidate
+                        print(f"Found cache meta at {cp}")
+                        break
+                if cache_meta:
+                    break
+        if cache_meta and "vmin" in cache_meta:
+            vmin, vmax = cache_meta["vmin"], cache_meta["vmax"]
+            rng = vmax - vmin
+            img_f = img.astype(np.float32)
+            img_min, img_max = float(img_f.min()), float(img_f.max())
+            if img_min < vmin or img_max > vmax:
+                pct_outside = ((img_f < vmin) | (img_f > vmax)).sum() / img_f.size * 100
+                print(f"WARNING: image range [{img_min:.2f}, {img_max:.2f}] "
+                      f"exceeds pretrain range [{vmin:.2f}, {vmax:.2f}] "
+                      f"({pct_outside:.1f}% of pixels will be clipped)")
+            img_norm = ((img_f - vmin) / rng).clip(0, 1).astype(np.float32)
+            scale = rng
+            offset = vmin
+            print(f"Using pretrain normalization: [{vmin:.2f}, {vmax:.2f}]")
+        else:
+            img_norm, scale, offset = normalise(img)
+            print("WARNING: cache meta not found, using per-image normalization")
     else:
+        img_norm, scale, offset = normalise(img)
         model, grid = meta_train(img_norm, args)
 
     # 2b. Optional fine-tune on this image
@@ -309,7 +361,8 @@ def main():
                 ft_scheduler.step()
             if step % 100 == 0:
                 lr_now = ft_opt.param_groups[0]["lr"]
-                print(f"  ft step {step:>5d}  loss={loss.item():.6f}  best={ft_best_loss:.6f}  lr={lr_now:.2e}")
+                print(f"  ft step {step:>5d}  loss={loss.item():.6f}  best={ft_best_loss:.6f}  lr={lr_now:.2e}",
+                      flush=True)
         if ft_best_state:
             model.load_state_dict(ft_best_state)
         print(f"Fine-tuning done. Best loss: {ft_best_loss:.6f}")
@@ -334,6 +387,8 @@ def main():
         "hidden_layers": args.hidden_layers,
         "modulation_layers": args.modulation_layers,
         "w0": args.w0,
+        "use_scale": args.scale_shift,
+        "output_bias": args.output_bias,
         "bits": args.bits,
         "quant_lo": lo,
         "quant_hi": hi,

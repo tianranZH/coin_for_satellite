@@ -47,6 +47,8 @@ def build_model(meta):
         modulation_layers=meta.get("modulation_layers", 1),
         w0=meta["w0"],
         latent_dim=meta["latent_dim"],
+        use_scale=meta.get("use_scale", False),
+        output_bias=meta.get("output_bias", 0.0),
     ).to(device)
     return model
 
